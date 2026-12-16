@@ -186,9 +186,35 @@ static StreamBufferHandle_t s_audio;
 
 // -- Wi-Fi ----------------------------------------------------------------------
 
+// The house has several mesh access points on one SSID. Left at defaults the
+// driver does a fast scan and joins the FIRST one it hears, however weak (and
+// stays there until the link drops), so after a power cut a satellite can end
+// up on a far node. Scan every channel and join the strongest instead.
+static uint32_t s_wifi_drops;          // Wi-Fi disconnects since boot
+static char s_wifi_lost[16] = "none";  // the last one: reason/rssi
+
+// The link right now, "<bssid>/<channel>/<rssi dBm>", for handshakes and LEVELS.
+static void wifi_link(char *out, size_t len)
+{
+    wifi_ap_record_t ap;
+    if (esp_wifi_sta_get_ap_info(&ap) != ESP_OK) {
+        snprintf(out, len, "none");
+        return;
+    }
+    snprintf(out, len, "%02x:%02x:%02x:%02x:%02x:%02x/%u/%d", ap.bssid[0], ap.bssid[1], ap.bssid[2],
+             ap.bssid[3], ap.bssid[4], ap.bssid[5], ap.primary, ap.rssi);
+}
+
 static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     if (base == WIFI_EVENT && (id == WIFI_EVENT_STA_START || id == WIFI_EVENT_STA_DISCONNECTED)) {
+        if (id == WIFI_EVENT_STA_DISCONNECTED) {
+            // Why the link dropped (wifi_err_reason_t; 200 = beacon timeout,
+            // 201 = no AP found), and how strong it was, for the next handshake.
+            wifi_event_sta_disconnected_t *ev = data;
+            s_wifi_drops++;
+            snprintf(s_wifi_lost, sizeof(s_wifi_lost), "%u/%d", ev->reason, ev->rssi);
+        }
         xEventGroupClearBits(s_wifi, WIFI_UP);
         esp_wifi_connect();   // retries forever; the driver paces attempts
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
@@ -214,6 +240,9 @@ static void wifi_start(void)
     wifi_config_t cfg = {0};
     strlcpy((char *)cfg.sta.ssid, WIFI_SSID, sizeof(cfg.sta.ssid));
     strlcpy((char *)cfg.sta.password, WIFI_PASSWORD, sizeof(cfg.sta.password));
+    cfg.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;      // see every access point...
+    cfg.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;  // ...and join the strongest
+    cfg.sta.failure_retry_cnt = 2;                    // a node that won't take us: try the next
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &cfg));
     ESP_ERROR_CHECK(esp_wifi_start());
@@ -670,11 +699,13 @@ static char s_lost[24] = "none";
 static int taco_connect(void)
 {
     int sock = tcp_open();
-    char hello[200];
-    // spk = the rate it plays at; boot/up/lost are for diagnosis.
-    snprintf(hello, sizeof(hello), "TACO %s %s afe=%s ch=%d spk=%d boot=%d up=%lld lost=%s\n", SAT_NAME,
-             SAT_TOKEN, s_afe_status, s_out_ch, s_spk ? I2S_RATE : 0, (int)esp_reset_reason(),
-             esp_timer_get_time() / 1000000, s_lost);
+    char hello[260], link[40];
+    wifi_link(link, sizeof(link));
+    // spk = the rate it plays at; boot/up/lost/wifi are for diagnosis.
+    snprintf(hello, sizeof(hello),
+             "TACO %s %s afe=%s ch=%d spk=%d boot=%d up=%lld lost=%s wifi=%s wifi_drops=%lu wifi_lost=%s\n",
+             SAT_NAME, SAT_TOKEN, s_afe_status, s_out_ch, s_spk ? I2S_RATE : 0, (int)esp_reset_reason(),
+             esp_timer_get_time() / 1000000, s_lost, link, (unsigned long)s_wifi_drops, s_wifi_lost);
     if (sock >= 0 && send(sock, hello, strlen(hello), 0) < 0) {
         close(sock);
         return -1;
@@ -1032,7 +1063,7 @@ static bool send_event(const char *what)
     }
     struct timeval tv = {.tv_sec = 5};
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    char line[320];
+    char line[400];   // a LEVELS report is about 200 characters
     snprintf(line, sizeof(line), "TACO-EVENT %s %s %s\n", SAT_NAME, SAT_TOKEN, what);
     bool ok = send_all(sock, (const uint8_t *)line, strlen(line)) && recv_line(sock, line, sizeof(line))
               && strcmp(line, "OK") == 0;
@@ -1052,10 +1083,11 @@ static void event_task(void *arg)
             todo &= ~EVENT_MUTE;
         }
         if (todo & EVENT_LEVELS) {
-            char what[256];
-            snprintf(what, sizeof(what), "LEVELS%s heap=%uK/%uK", s_levels,
+            char what[300], link[40];
+            wifi_link(link, sizeof(link));
+            snprintf(what, sizeof(what), "LEVELS%s heap=%uK/%uK wifi=%s", s_levels,
                      (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
-                     (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024));
+                     (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024), link);
             send_event(what);              // a missed report doesn't matter
             todo &= ~EVENT_LEVELS;
         }
