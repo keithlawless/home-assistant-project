@@ -8,6 +8,8 @@ the scores, under <clips_dir>/wake/ and <clips_dir>/near_miss/:
   triggers easy to pick out.
 - near_miss: the ~2.4 s around a score that came close without firing, which
   is what a missed "Hey Taco" looks like.
+- loud_output: the last 10 s from a satellite channel that streamed a
+  minute without one quiet frame (its speech front end misbehaving, or stuck).
 
 Files are written on a background thread, and the oldest are deleted once a
 folder holds more than max_clips.

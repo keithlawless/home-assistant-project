@@ -29,8 +29,8 @@ from taco.voices import DEFAULT_VOICE, PREVIEW_TEXT
 from .alarm import AlarmPlayer
 from .clips import ClipRecorder
 from .tv import TvPauser
-from .audio import (Microphone, NetworkMicrophone, SatelliteChannel, SatelliteMix, SatelliteSpeaker, Speaker,
-                    tone)
+from .audio import (STUCK_S, Microphone, NetworkMicrophone, SatelliteChannel, SatelliteMix, SatelliteSpeaker,
+                    Speaker, tone)
 from .core_link import CoreLink
 from .hermes import HermesClient, asks_question
 from .listen import record_request
@@ -521,9 +521,24 @@ class VoiceLoop:
                 if (stuck := mic.check_stuck()) is not None:
                     self.events.send("mic_health", mic=mic.name, stuck=stuck,
                                      local=mic is self.listeners[0][0])
+                if _is_satellite(mic) and mic.check_loud_output():
+                    self._loud_output_clip(mic)
             for sat in self._satellites():
                 sat.check_firmware()
                 sat.check_afe()
+
+    def _loud_output_clip(self, mic) -> None:
+        """A satellite channel streamed a minute of loud audio. Unless the
+        board's own mics are loud too (then it's stuck, or the room really is
+        that loud), that's its speech front end misbehaving: keep the last
+        10 s, to hear what it sends."""
+        board = mic.parent if isinstance(mic, SatelliteChannel) else mic
+        log.info("mic %r: streamed loud audio for %.0f s; the board's mics read %s dBFS",
+                 mic.name, STUCK_S,
+                 "?" if board.raw_mic_db is None else f"{board.raw_mic_db:.0f}")
+        if self.clips and mic.recent:
+            self.clips.save("loud_output", mic.name, np.concatenate(list(mic.recent)),
+                            {"mic": mic.name, "raw_mic_db": board.raw_mic_db})
 
     def _clip_request(self, audio: np.ndarray | None, text: str | None) -> None:
         """Save the current wake's clip with the request that followed it

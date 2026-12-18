@@ -24,6 +24,7 @@ import struct
 import subprocess
 import threading
 import time
+from collections import deque
 from pathlib import Path
 
 import numpy as np
@@ -38,6 +39,13 @@ STALL_S = 3.0         # a live source this quiet has stopped streaming
 # between words even in the noisiest saved kitchen clip (music, a busy room).
 STUCK_DB = -40.0
 STUCK_S = 60.0
+# A satellite is judged by its board's raw mics, from its once-a-minute
+# LEVELS report, not by what it streams: with the speech front end on, that
+# is the front end's output, which on 2026-12-14 went loud for 37 minutes
+# while the mics peaked at -58 dBFS. Stuck = both mics' minute RMS at or
+# over STUCK_DB in this many reports in a row (two minutes).
+STUCK_REPORTS = 2
+RECENT_FRAMES = 125   # the last 10 s of each source, for diagnostic clips
 _STUCK_POWER = (10 ** (STUCK_DB / 20) * 32768) ** 2   # mean square at STUCK_DB
 
 
@@ -58,6 +66,8 @@ class _FrameSource:
         self._stalled_since: float | None = None
         self._last_quiet: float | None = None  # newest frame under STUCK_DB
         self.stuck = False
+        self._loud_output = False   # see check_loud_output
+        self.recent: deque[np.ndarray] = deque(maxlen=RECENT_FRAMES)
 
     @property
     def live(self) -> bool:
@@ -79,13 +89,33 @@ class _FrameSource:
             log.info("mic %r: audio back after %.0f s", self.name, now - self._stalled_since)
             self._stalled_since = None
 
+    def _loud_s(self) -> float | None:
+        """How long the stream has gone without a frame under STUCK_DB."""
+        if self.last_frame is None or self._last_quiet is None:
+            return None
+        return self.last_frame - self._last_quiet
+
+    def check_loud_output(self) -> bool:
+        """True once when the stream has been loud for STUCK_S without one
+        quiet frame (cleared by a quiet frame). For satellites this is a
+        diagnostic, not a health alarm: see STUCK_REPORTS."""
+        loud_s = self._loud_s()
+        if loud_s is None:
+            return False
+        if not self._loud_output and loud_s >= STUCK_S:
+            self._loud_output = True
+            return True
+        if self._loud_output and loud_s < STUCK_S:
+            self._loud_output = False
+        return False
+
     def check_stuck(self, now: float | None = None) -> bool | None:
         """Whether the source just became stuck (True) or came unstuck
         (False): loud for STUCK_S without one quiet frame, which no room
         does, so it's sending noise rather than sound. None = no change."""
-        if self.last_frame is None or self._last_quiet is None:
+        loud_s = self._loud_s()
+        if loud_s is None:
             return None
-        loud_s = self.last_frame - self._last_quiet
         if not self.stuck and loud_s >= STUCK_S:
             self.stuck = True
             log.warning("mic %r: stuck, no frame under %.0f dBFS for %.0f s", self.name, STUCK_DB, loud_s)
@@ -99,6 +129,7 @@ class _FrameSource:
     def _put(self, chunk: bytes) -> None:
         self.last_frame = time.monotonic()
         frame = np.frombuffer(chunk, dtype=np.int16)
+        self.recent.append(frame)
         f = frame.astype(np.float32)
         if self._last_quiet is None or float(np.dot(f, f)) / max(len(f), 1) < _STUCK_POWER:
             self._last_quiet = self.last_frame
@@ -163,6 +194,10 @@ class SatelliteChannel(_FrameSource):
 
     def start(self) -> None:
         """Nothing to start: the parent's connection feeds it."""
+
+    def check_stuck(self, now: float | None = None) -> bool | None:
+        """Never: the board's mics are judged once, on the parent."""
+        return None
 
     @property
     def live(self) -> bool:
@@ -251,6 +286,10 @@ class NetworkMicrophone(_FrameSource):
         self.speaker = False   # the board can play replies (spk=<rate>)
         self.speaker_rate = 16000   # what it plays at: spk=1 meant 16 kHz
         self.second = SatelliteChannel(self, ready)
+        # From the board's LEVELS reports: its mics' last minute RMS (the
+        # quieter of the two) and how many reports in a row were loud.
+        self.raw_mic_db: float | None = None
+        self._raw_loud = 0
         # Holds "on" or "off" to switch the speech front end (deploy/satellite-afe.sh).
         self.afe_file = Path(afe_file) if afe_file else None
         self._afe_want = self._afe_wanted()
@@ -388,8 +427,25 @@ class NetworkMicrophone(_FrameSource):
         elif words[:1] == ["LEVELS"]:
             # Per-channel "rms/peak" dBFS, for checking the board's channel layout.
             log.info("satellite %r: channel levels (rms/peak dBFS) %s", self.name, " ".join(words[1:]))
+            if (db := mic_rms(words[1:])) is not None:
+                self.raw_mic_db = db
+                self._raw_loud = self._raw_loud + 1 if db >= STUCK_DB else 0
         else:
             log.warning("satellite %r: unknown event %r", self.name, " ".join(words))
+
+    def check_stuck(self, now: float | None = None) -> bool | None:
+        """Like a local mic's, but from the board's raw mic levels."""
+        loud = self._raw_loud >= STUCK_REPORTS
+        if loud and not self.stuck:
+            self.stuck = True
+            log.warning("mic %r: stuck, the board's mics read %.0f dBFS for %d min",
+                        self.name, self.raw_mic_db, self._raw_loud)
+            return True
+        if self.stuck and not loud:
+            self.stuck = False
+            log.info("mic %r: hearing the room again", self.name)
+            return False
+        return None
 
     def _serve_update(self, conn: socket.socket, ip: str, running: str) -> None:
         """Answer a firmware check: the image if its version differs."""
@@ -425,8 +481,9 @@ class NetworkMicrophone(_FrameSource):
             opts = dict(w.split("=", 1) for w in parts[3:] if "=" in w)
             channels = 2 if opts.get("ch") == "2" else 1
             with self._lock:
-                self.last_frame = time.monotonic()   # don't count the time it was away
-                self.second.last_frame = self.last_frame
+                # Don't count the time it was away, as missing audio or as loud.
+                self.last_frame = self._last_quiet = time.monotonic()
+                self.second.last_frame = self.second._last_quiet = self.last_frame
                 old, self._conn = self._conn, conn
                 self.afe, self.channels = opts.get("afe"), channels
                 self.speaker, self.speaker_rate = _speaker_option(opts.get("spk"))
@@ -457,6 +514,19 @@ class NetworkMicrophone(_FrameSource):
                     self._conn = None
                     log.warning("satellite %r: disconnected", self.name)
             _close(conn)
+
+
+def mic_rms(levels: list[str]) -> float | None:
+    """The quieter mic's RMS (dBFS) in a LEVELS report: words "rms/peak"
+    per channel, then key=value. Four channels are the ES7210 layout, mics
+    on 1 and 3 (satellite/esp32 MIC_A, MIC_B); otherwise all channels count."""
+    try:
+        chans = [float(w.split("/", 1)[0]) for w in levels if "=" not in w and "/" in w]
+    except ValueError:
+        return None
+    if len(chans) == 4:
+        chans = [chans[1], chans[3]]
+    return min(chans) if chans else None
 
 
 def image_version(image: bytes) -> str | None:

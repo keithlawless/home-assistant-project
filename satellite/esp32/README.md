@@ -73,6 +73,8 @@ If the monitor shows `can't reach Taco at 192.168.4.239:10700; retrying`, nothin
 
 ## Notes
 - Every `LEVELS_EVERY_S` (in `main.c`; 0 turns it off), the board reports each channel's rms and peak dBFS. taco-voice logs it as `channel levels (rms/peak dBFS) …`.
+  taco-voice also judges whether the board's mics are stuck from it: both mic channels at or over −40 dBFS RMS for two reports in a row raises the "mic is stuck" health card. The streamed audio isn't used for this, because with the speech front end on it's the front end's output, not the mics.
+- Wi-Fi: the board scans every channel and joins the strongest access point with the SSID (`WIFI_ALL_CHANNEL_SCAN`, `WIFI_CONNECT_AP_BY_SIGNAL`), every time it connects. The ESP-IDF default joins the first one it hears, which in a mesh can be a far node, and then stays on it. The board doesn't roam while connected. The handshake carries `wifi=<access point MAC>/<channel>/<RSSI dBm>`, `wifi_drops=<disconnects since boot>` and `wifi_lost=<reason>/<RSSI>` for the last drop (ESP-IDF `wifi_err_reason_t`: 200 beacon timeout, 201 no AP found, …). The `LEVELS` report ends with the same `wifi=`, so the log shows the link once a minute.
 - The audio isn't encrypted. The token and the `allow` list are the only protection, so keep port 10700 on the LAN.
 - Possible next step on this board: barge-in from the living room, using the front end's echo cancellation with the ES7210's speaker-loopback channel (see `PLAN.md`, "Future features").
 

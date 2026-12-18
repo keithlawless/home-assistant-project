@@ -519,3 +519,90 @@ def test_wake_chime_plays_in_both_rooms_for_a_satellite_turn():
     loop.flush_mics = lambda: None
     loop._play_and_wait(np.zeros(100, dtype=np.int16), 22050)
     assert loop.speaker.played == [22050] and loop.reply.played == [22050]
+
+
+# -- stuck mics: judged by the board's raw levels, not by the stream ----------
+
+QUIET_LEVELS = "LEVELS -86/-71 -73/-58 -180/-180 -73/-58 wall=60.0s heap=33K/23K wifi=aa:bb:cc:dd:ee:ff/6/-61"
+STUCK_LEVELS = "LEVELS -86/-71 -14/-10 -180/-180 -15/-11 wall=60.0s heap=33K/23K wifi=aa:bb:cc:dd:ee:ff/6/-61"
+
+
+def test_mic_rms_takes_the_quieter_mic_channel():
+    from taco.voice.audio import mic_rms
+    assert mic_rms(QUIET_LEVELS.split()[1:]) == -73
+    assert mic_rms("-86/-71 -20/-10 -180/-180 -60/-50".split()) == -60   # one mic loud: not stuck
+    assert mic_rms("-50/-40 -60/-45".split()) == -60                     # other layouts: every channel
+    assert mic_rms(["wall=60.0s"]) is None
+    assert mic_rms(["x/y"]) is None
+
+
+def test_satellite_stuck_after_two_loud_reports_and_clears_on_a_quiet_one():
+    mic = start_mic()
+    send_event(mic, STUCK_LEVELS)
+    assert mic.check_stuck() is None                 # one minute could be a loud room
+    send_event(mic, STUCK_LEVELS)
+    assert mic.check_stuck() is True and mic.stuck
+    assert mic.check_stuck() is None                 # reported once
+    send_event(mic, QUIET_LEVELS)
+    assert mic.check_stuck() is False and not mic.stuck
+
+
+def test_loud_stream_with_quiet_mics_is_not_stuck():
+    """2026-12-14: the front end streamed loud audio for 37 minutes while
+    the board's mics were quiet. That's a clip for diagnosis, not an alarm."""
+    loud = np.full(FRAME_SAMPLES * 2, 9000, dtype=np.int16)   # both channels, -11 dBFS
+    mic = start_mic()
+    with connect_with(mic, "afe=on ch=2") as sock:
+        wait_for(lambda: mic.connected)
+        sock.sendall(loud.tobytes())
+        wait_for(lambda: mic.second.read_nowait() is not None)
+        send_event(mic, QUIET_LEVELS)
+        send_event(mic, QUIET_LEVELS)
+        for src in (mic, mic.second):
+            src._last_quiet -= 61                     # as if a minute of loud frames
+            assert src.check_stuck() is None and not src.stuck
+            assert src.check_loud_output() is True    # once per episode
+            assert src.check_loud_output() is False
+            assert len(src.recent) >= 1               # what a clip would hold
+
+
+def test_reconnect_after_a_long_absence_is_not_stuck():
+    """2026-12-12: satellites back from a Wi-Fi drop read 'stuck for 122 s'
+    at once, because connecting moved last_frame on but not the quiet mark."""
+    mic = start_mic()
+    with connect_with(mic, "afe=on ch=2"):
+        wait_for(lambda: mic.connected)
+    wait_for(lambda: not mic.connected)
+    for src in (mic, mic.second):
+        src.last_frame = src._last_quiet = time.monotonic() - 120   # away two minutes
+    with connect_with(mic, "afe=on ch=2"):
+        wait_for(lambda: mic.connected)
+        for src in (mic, mic.second):
+            assert src.check_loud_output() is False
+            assert src._loud_s() == 0
+
+
+def test_handshake_wifi_details_are_logged(caplog):
+    import logging
+    caplog.set_level(logging.INFO, logger="taco.voice.audio")
+    mic = start_mic()
+    with connect_with(mic, "afe=on ch=2 wifi=aa:bb:cc:dd:ee:ff/6/-61 wifi_drops=3 wifi_lost=200/-80"):
+        wait_for(lambda: mic.connected)
+    assert "wifi=aa:bb:cc:dd:ee:ff/6/-61 wifi_drops=3 wifi_lost=200/-80" in caplog.text
+
+
+def test_loud_output_saves_a_clip_of_the_last_seconds(tmp_path):
+    from types import SimpleNamespace
+
+    from taco.voice.clips import ClipRecorder
+    from taco.voice.main import VoiceLoop
+    mic = start_mic()
+    send_event(mic, QUIET_LEVELS)
+    for _ in range(3):
+        mic.second._put(np.full(FRAME_SAMPLES, 9000, dtype=np.int16).tobytes())
+    loop = SimpleNamespace(clips=ClipRecorder(tmp_path))
+    VoiceLoop._loud_output_clip(loop, mic.second)
+    loop.clips.wait()
+    wavs = list((tmp_path / "loud_output").glob("*_living-room-2.wav"))
+    assert len(wavs) == 1 and wavs[0].stat().st_size > 3 * FRAME_SAMPLES * 2
+    assert '"raw_mic_db": -73' in wavs[0].with_suffix(".json").read_text()
