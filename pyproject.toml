@@ -28,6 +28,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+speaker = ["sherpa-onnx>=1.10"]   # speaker recognition trials (voiceprint/), not the live services
 
 [project.scripts]
 taco-voice = "taco.voice.main:main"
